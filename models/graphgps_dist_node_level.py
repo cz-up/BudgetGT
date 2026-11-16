@@ -116,13 +116,6 @@ class PerformerFastAttention(nn.Module):
         proj = _gaussian_orthogonal_random_matrix(nb_features, dim_heads)
         self.register_buffer("projection_matrix", proj)
 
-    def redraw_projection_matrix(self, device=None):
-        """Re-randomize the projection matrix (call periodically for variance reduction)."""
-        nb_rows, nb_columns = self.projection_matrix.shape
-        proj = _gaussian_orthogonal_random_matrix(nb_rows, nb_columns,
-                                                  device=device or self.projection_matrix.device)
-        self.projection_matrix.copy_(proj)
-
     def forward(self, q, k, v):
         """q / k / v: (B, H, N, d_head)  →  output (B, H, N, d_head)."""
         q_prime = _softmax_kernel(q, projection_matrix=self.projection_matrix, is_query=True)
@@ -362,13 +355,12 @@ class GraphGPS(nn.Module):
             "none": "none",
             "all": "layer",
             "layer": "layer",
-            "ffn_only": "ffn_only",
             "multi_tier": "multi_tier",
         }
         resolved_mode = mode_aliases.get(mode)
         if resolved_mode is None:
             raise ValueError(
-                f"activation_checkpoint_mode must be 'all', 'ffn_only', or 'multi_tier', got {mode!r}"
+                f"activation_checkpoint_mode must be 'all' or 'multi_tier', got {mode!r}"
             )
         enabled = bool(enabled) and resolved_mode != "none"
         self.activation_checkpoint = enabled
@@ -385,14 +377,6 @@ class GraphGPS(nn.Module):
     def comm_aware_notify_step_end(self, device, t_bwd: float = None, t_fwd: float = None) -> None:
         if self._comm_ckpt is not None:
             self._comm_ckpt.notify_step_end(device, t_bwd=t_bwd, t_fwd=t_fwd)
-
-    def redraw_performer_projections(self, device=None):
-        """Re-randomize all FAVOR+ projection matrices (call periodically during training)."""
-        for layer in self.layers:
-            core = layer.self_attention.dist_attn
-            core = getattr(core, "local_attn", core)
-            if hasattr(core, "performer"):
-                core.performer.redraw_projection_matrix(device=device)
 
     def forward(self, x, attn_bias, edge_index, attn_type=None):
         x = x.unsqueeze(0)

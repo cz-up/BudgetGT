@@ -1,20 +1,15 @@
 import torch
 import math
-from collections import deque
 import torch.nn as nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
-from torch_geometric.utils import degree
-from torch_sparse import SparseTensor, matmul
 from torch_scatter import scatter
 from gt_sp.layer import DistributedAttentionNoMerge
 from gt_sp.initialize import (
     sequence_parallel_is_initialized,
     get_sequence_parallel_group,
     get_sequence_parallel_world_size,
-    get_last_batch_flag,
 )
-from flash_attn import flash_attn_qkvpacked_func, flash_attn_func
 
 try:
     from gt_sp.multi_tier import _MultiTierResourceManager, apply_tier
@@ -26,7 +21,7 @@ except ModuleNotFoundError as exc:
     def apply_tier(layer, mode: str, x, **kwargs):
         if mode == "retain":
             return layer(x, **kwargs)
-        if mode in ("keep_mha", "ffn_only"):
+        if mode == "keep_mha":
             x = layer.forward_attn_only(x, **kwargs)
             return layer.forward_ffn_checkpointed(x)
 
@@ -79,69 +74,11 @@ class CoreAttention(nn.Module):
         self.num_heads = num_heads
         self.att_dropout = nn.Dropout(attention_dropout_rate)
         self.attention_dropout_rate = attention_dropout_rate
-        self.capture_full_attn = False
-        self.last_full_attn_mean = None
-        self.full_attention_extra_bias = None
-
-
 
     def reset_parameters(self):
         torch.nn.init.constant_(self.b, 0.1)
 
 
-    def enable_hop_mass_tracking(
-        self,
-        mass: float = 0.95,
-        max_queries: int = 64,
-        query_sampling: str = "random",
-        max_batches: int = 1,
-        max_hop: int = 15,
-    ) -> None:
-        self.track_hop_mass = True
-        self.hop_mass_target = float(mass)
-        self.hop_mass_max_queries = int(max_queries)
-        self.hop_mass_query_sampling = str(query_sampling)
-        self.hop_mass_max_batches = int(max_batches)
-        self.hop_mass_max_hop = int(max_hop)
-        self.reset_hop_mass_stats()
-
-    def disable_hop_mass_tracking(self) -> None:
-        self.track_hop_mass = False
-
-    def set_full_attention_capture(self, enabled: bool = True) -> None:
-        self.capture_full_attn = bool(enabled)
-        if not self.capture_full_attn:
-            self.last_full_attn_mean = None
-
-    def get_last_full_attention_mean(self):
-        return self.last_full_attn_mean
-
-    def set_full_attention_extra_bias(self, extra_bias) -> None:
-        self.full_attention_extra_bias = extra_bias
-
-    def reset_hop_mass_stats(self) -> None:
-        self.hop_mass_sum = []
-        self.hop_node_count_sum = []
-        self.hop_mass_count = 0
-        self.hop_mass_max_sum = 0.0
-        self.hop_mass_max_count = 0
-        self.hop_mass_max = 0
-        self.hop_mass_batch_count = 0
-
-    def get_hop_mass_stats(self):
-        if not getattr(self, "track_hop_mass", False) or self.hop_mass_count == 0:
-            return None
-        return (
-            list(self.hop_mass_sum),
-            self.hop_mass_count,
-            self.hop_mass_max_sum,
-            self.hop_mass_max_count,
-            self.hop_mass_max,
-            list(self.hop_node_count_sum),
-        )
-
-
-    
     def sparse_attention_bias(self, k, q, v, edge_index, attn_bias):
         # kqv: [b, s+p, np, hn], edge_index: [2, n_edges], attn_bias: [b, s+p, s+p, np]
         batch_size, node_num = k.size(0), k.size(1)
@@ -228,15 +165,8 @@ class CoreAttention(nn.Module):
             # attn_bias = attn_bias.repeat(1, 1, 1, num_heads) 
             attn_bias = attn_bias.view(*output_size) # [b, s+1, s+1, np] -> [b, np, s+1, s+1]
             x = x + attn_bias
-        extra_bias = getattr(self, "full_attention_extra_bias", None)
-        if extra_bias is not None:
-            x = x + extra_bias.to(device=x.device, dtype=x.dtype)
-        attn_probs = torch.softmax(x, dim=3)
-        if getattr(self, "capture_full_attn", False):
-            self.last_full_attn_mean = attn_probs.mean(dim=1).detach().cpu()
-        if getattr(self, "track_hop_mass", False):
-            self._accumulate_hop_mass(attn_probs, edge_index)
-        x = self.att_dropout(attn_probs)
+        x = torch.softmax(x, dim=3)
+        x = self.att_dropout(x)
 
         # =========================
         # Context layer. [s, b, hp]
@@ -271,184 +201,6 @@ class CoreAttention(nn.Module):
 
         return x
 
-
-    def _accumulate_hop_mass(self, attn_probs: torch.Tensor, edge_index: torch.Tensor) -> None:
-        if edge_index is None or edge_index.numel() == 0:
-            return
-        if not getattr(self, "track_hop_mass", False):
-            return
-        if self.hop_mass_max_batches > 0 and self.hop_mass_batch_count >= self.hop_mass_max_batches:
-            return
-        self.hop_mass_batch_count += 1
-
-        bsz, n_head, q_len, k_len = attn_probs.shape
-        if bsz == 0 or q_len == 0 or k_len == 0:
-            return
-
-        edge_cpu = edge_index.detach().cpu()
-        src = edge_cpu[0].long()
-        dst = edge_cpu[1].long()
-        valid = (src >= 0) & (dst >= 0) & (src < k_len) & (dst < k_len)
-        if not valid.any():
-            return
-        src = src[valid]
-        dst = dst[valid]
-
-        adj = [[] for _ in range(k_len)]
-        for s, d in zip(src.tolist(), dst.tolist()):
-            adj[s].append(d)
-            adj[d].append(s)
-
-        probs = attn_probs.mean(dim=1).detach().cpu()
-        start_q = 1 if q_len > 1 else 0
-        if start_q >= q_len:
-            return
-        num_candidates = q_len - start_q
-        sample_count = min(num_candidates, max(1, self.hop_mass_max_queries))
-        query_sampling = getattr(self, "hop_mass_query_sampling", "random")
-        if query_sampling == "random":
-            query_indices = torch.randperm(num_candidates)[:sample_count].add_(start_q).tolist()
-        else:
-            query_indices = list(range(start_q, start_q + sample_count))
-        max_hop = int(self.hop_mass_max_hop)
-        mass_target = max(0.0, min(self.hop_mass_target, 1.0))
-
-        for b in range(bsz):
-            for q in query_indices:
-                p = probs[b, q, :].float()
-                if k_len > 1:
-                    p[0] = 0.0
-                total_mass = float(p.sum().item())
-                if total_mass <= 0:
-                    continue
-                target_mass = mass_target * total_mass
-                dist = [-1] * k_len
-                dist[q] = 0
-                q_deque = deque([q])
-                while q_deque:
-                    cur = q_deque.popleft()
-                    d = dist[cur]
-                    if max_hop > 0 and d >= max_hop:
-                        continue
-                    for nxt in adj[cur]:
-                        if dist[nxt] != -1:
-                            continue
-                        dist[nxt] = d + 1
-                        q_deque.append(nxt)
-
-                hop_mass = []
-                hop_node_count = []
-                for idx, d in enumerate(dist):
-                    if d < 0:
-                        continue
-                    if max_hop > 0 and d > max_hop:
-                        continue
-                    while len(hop_mass) <= d:
-                        hop_mass.append(0.0)
-                        hop_node_count.append(0)
-                    hop_mass[d] += float(p[idx].item())
-                    hop_node_count[d] += 1
-                if not hop_mass:
-                    continue
-                cum = 0.0
-                trimmed = []
-                for m in hop_mass:
-                    cum += m
-                    trimmed.append(m)
-                    if cum >= target_mass:
-                        break
-                if cum <= 0:
-                    continue
-                needed_hop = len(trimmed) - 1
-                if len(self.hop_mass_sum) < len(trimmed):
-                    self.hop_mass_sum.extend([0.0] * (len(trimmed) - len(self.hop_mass_sum)))
-                for i, m in enumerate(trimmed):
-                    self.hop_mass_sum[i] += m / cum
-                # Accumulate node counts across ALL reachable hops (not trimmed) for N_eff
-                if len(self.hop_node_count_sum) < len(hop_node_count):
-                    self.hop_node_count_sum.extend([0] * (len(hop_node_count) - len(self.hop_node_count_sum)))
-                for i, c in enumerate(hop_node_count):
-                    self.hop_node_count_sum[i] += c
-                self.hop_mass_count += 1
-                self.hop_mass_max_sum += float(needed_hop)
-                self.hop_mass_max_count += 1
-                if needed_hop > self.hop_mass_max:
-                    self.hop_mass_max = needed_hop
-
-
-    def _accumulate_sparse_hop_mass(
-        self,
-        edge_index: torch.Tensor,
-        edge_hops: torch.Tensor,
-        score: torch.Tensor,
-        Z: torch.Tensor,
-    ) -> None:
-        if edge_index is None or edge_hops is None:
-            return
-        if not getattr(self, "track_hop_mass", False):
-            return
-        if self.hop_mass_max_batches > 0 and self.hop_mass_batch_count >= self.hop_mass_max_batches:
-            return
-        if score.numel() == 0:
-            return
-        self.hop_mass_batch_count += 1
-
-        edge_hops = edge_hops.to(score.device).long()
-        dst = edge_index[1].to(torch.long)
-        denom = Z[dst] + 1e-6
-        weights = (score / denom).squeeze(-1)
-        if weights.numel() == 0:
-            return
-        weights = weights.mean(dim=1)
-
-        max_hop_limit = int(self.hop_mass_max_hop)
-        if max_hop_limit > 0:
-            mask = (edge_hops >= 0) & (edge_hops <= max_hop_limit)
-        else:
-            mask = edge_hops >= 0
-        if not mask.any():
-            return
-        edge_hops = edge_hops[mask]
-        dst = dst[mask]
-        weights = weights[mask]
-
-        max_hop = int(edge_hops.max().item()) + 1
-        if max_hop <= 0:
-            return
-        num_nodes = int(dst.max().item()) + 1
-        combined = dst * max_hop + edge_hops
-        node_hop = weights.new_zeros(num_nodes * max_hop)
-        node_hop.scatter_add_(0, combined, weights)
-        hop_mass = node_hop.view(num_nodes, max_hop).sum(dim=0)
-        total = float(hop_mass.sum().item())
-        if total <= 0:
-            return
-        hop_mass = hop_mass / total
-        if len(self.hop_mass_sum) < max_hop:
-            self.hop_mass_sum.extend([0.0] * (max_hop - len(self.hop_mass_sum)))
-        for i in range(max_hop):
-            self.hop_mass_sum[i] += float(hop_mass[i].item())
-        self.hop_mass_count += 1
-
-        mass_target = max(0.0, min(self.hop_mass_target, 1.0))
-        if mass_target > 0.0:
-            cum = hop_mass.cumsum(dim=0)
-            hit = torch.nonzero(cum >= mass_target, as_tuple=False)
-            if hit.numel() > 0:
-                needed = int(hit[0].item())
-                self.hop_mass_max_sum += float(needed)
-                self.hop_mass_max_count += 1
-                if needed > self.hop_mass_max:
-                    self.hop_mass_max = needed
-
-    # ------------------------------------------------------------------
-    # Two-phase sparse attention for communication-computation overlap.
-    # Phase 1 (sparse_score_phase): depends only on Q and K
-    # Phase 2 (sparse_aggregate_phase): depends on V and the scores
-    # ------------------------------------------------------------------
-
-
-
     def forward(self, q, k, v, attn_bias=None, edge_index=None, attn_type=None):
         # ===================================
         # Raw attention scores. [b, np, s+1, s+1]
@@ -460,13 +212,6 @@ class CoreAttention(nn.Module):
             x = self.full_attention(k, q, v, attn_bias, edge_index=edge_index)
         elif attn_type == "sparse":
             x = self.sparse_attention_bias(k, q, v, edge_index, attn_bias)
-            # x = x.float()
-        elif attn_type == "flash":
-            q = q.half()
-            k = k.half()
-            v = v.half()
-            x = flash_attn_func(q, k, v, self.attention_dropout_rate)
-            x = x.float()
 
         # [b, s+1, hp]
         x = x.view(batch_size, s_len, -1)
@@ -655,95 +400,18 @@ class Graphormer(nn.Module):
         self._comm_ckpt = None  # _MultiTierResourceManager | None
         self.apply(lambda module: init_params(module, n_layers=n_layers))
 
-    @staticmethod
-    def _get_core_attention(layer):
-        dist_attn = layer.self_attention.dist_attn
-        return getattr(dist_attn, "local_attn", dist_attn)
-
-    def enable_hop_mass_tracking(
-        self,
-        mass: float = 0.95,
-        max_queries: int = 64,
-        query_sampling: str = "random",
-        max_batches: int = 1,
-        max_hop: int = 15,
-    ) -> None:
-        for layer in self.layers:
-            core_attn = self._get_core_attention(layer)
-            if hasattr(core_attn, "enable_hop_mass_tracking"):
-                core_attn.enable_hop_mass_tracking(mass, max_queries, query_sampling, max_batches, max_hop)
-
-    def _selected_full_attention_layer_indices(self, layer_mode: str = "all"):
-        if not self.layers:
-            return []
-        mode = str(layer_mode).lower()
-        if mode == "last":
-            return [len(self.layers) - 1]
-        if mode == "all":
-            return list(range(len(self.layers)))
-        raise ValueError(f"Unsupported full-attention layer mode: {layer_mode}")
-
-    def set_full_attention_capture_layers(self, enabled: bool = True, layer_mode: str = "all") -> None:
-        enabled_indices = set(self._selected_full_attention_layer_indices(layer_mode)) if enabled else set()
-        for i, layer in enumerate(self.layers):
-            core_attn = self._get_core_attention(layer)
-            if hasattr(core_attn, "set_full_attention_capture"):
-                core_attn.set_full_attention_capture(i in enabled_indices)
-
-    def get_full_attention_means_per_layer(self, layer_mode: str = "all"):
-        attn_means = []
-        for i in self._selected_full_attention_layer_indices(layer_mode):
-            core_attn = self._get_core_attention(self.layers[i])
-            get_fn = getattr(core_attn, "get_last_full_attention_mean", None)
-            attn_means.append(get_fn() if callable(get_fn) else None)
-        return attn_means
-
-    def set_full_attention_extra_biases(self, extra_biases, layer_mode: str = "all") -> None:
-        indices = self._selected_full_attention_layer_indices(layer_mode)
-        if extra_biases is None:
-            bias_by_index = {}
-        else:
-            if len(extra_biases) != len(indices):
-                raise ValueError(
-                    f"Expected {len(indices)} full-attention extra bias tensors for layer_mode={layer_mode}, "
-                    f"got {len(extra_biases)}."
-                )
-            bias_by_index = {layer_idx: extra_biases[pos] for pos, layer_idx in enumerate(indices)}
-        for i, layer in enumerate(self.layers):
-            core_attn = self._get_core_attention(layer)
-            set_fn = getattr(core_attn, "set_full_attention_extra_bias", None)
-            if callable(set_fn):
-                set_fn(bias_by_index.get(i, None))
-
-    def set_last_layer_full_attention_capture(self, enabled: bool = True) -> None:
-        self.set_full_attention_capture_layers(enabled, layer_mode="last")
-
-    def get_last_layer_full_attention_mean(self):
-        attn_means = self.get_full_attention_means_per_layer(layer_mode="last")
-        return attn_means[0] if attn_means else None
-
-    def set_last_layer_full_attention_extra_bias(self, extra_bias) -> None:
-        self.set_full_attention_extra_biases([extra_bias], layer_mode="last")
-
-    def disable_hop_mass_tracking(self) -> None:
-        for layer in self.layers:
-            core_attn = self._get_core_attention(layer)
-            if hasattr(core_attn, "disable_hop_mass_tracking"):
-                core_attn.disable_hop_mass_tracking()
-
     def set_activation_checkpoint(self, enabled: bool = True, mode: str | None = None, deferred: bool = False) -> None:
         mode_aliases = {
             None: "none",
             "none": "none",
             "all": "layer",
             "layer": "layer",
-            "ffn_only": "ffn_only",
             "multi_tier": "multi_tier",
         }
         resolved_mode = mode_aliases.get(mode)
         if resolved_mode is None:
             raise ValueError(
-                f"activation_checkpoint_mode must be 'all', 'ffn_only', or 'multi_tier', got {mode!r}"
+                f"activation_checkpoint_mode must be 'all' or 'multi_tier', got {mode!r}"
             )
         enabled = bool(enabled) and resolved_mode != "none"
         self.activation_checkpoint = enabled
@@ -785,24 +453,6 @@ class Graphormer(nn.Module):
         """
         if self._comm_ckpt is not None:
             self._comm_ckpt.notify_step_end(device, t_bwd=t_bwd, t_fwd=t_fwd)
-
-    def reset_hop_mass_stats(self) -> None:
-        for layer in self.layers:
-            core_attn = self._get_core_attention(layer)
-            if hasattr(core_attn, "reset_hop_mass_stats"):
-                core_attn.reset_hop_mass_stats()
-
-    def get_hop_mass_stats_per_layer(self):
-        stats = []
-        for layer in self.layers:
-            core_attn = self._get_core_attention(layer)
-            if hasattr(core_attn, "get_hop_mass_stats"):
-                stats.append(core_attn.get_hop_mass_stats())
-            else:
-                stats.append(None)
-        return stats
-
-
 
     def forward(self, x, attn_bias, edge_index, perturb=None, attn_type=None):
         # x → [bs=1, s/p, x_d]
@@ -872,7 +522,7 @@ class Graphormer(nn.Module):
             if ckpt_mode == "multi_tier" and self._comm_ckpt is not None:
                 layer_mode = self._comm_ckpt.mode(i)
             else:
-                layer_mode = ckpt_mode  # "layer" or "ffn_only" applies uniformly
+                layer_mode = ckpt_mode  # "layer" applies uniformly
 
             output = apply_tier(
                 enc_layer, layer_mode, output,

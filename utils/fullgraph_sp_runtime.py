@@ -10,7 +10,6 @@ from __future__ import annotations
 import gc
 import time
 
-import os
 
 import torch
 import torch.distributed as dist
@@ -966,12 +965,7 @@ def _print_peak_gpu_memory(args, device: str):
         gathered = [torch.zeros_like(mem) for _ in range(dist.get_world_size())]
         dist.all_gather(gathered, mem)
         if args.rank == 0:
-            if os.environ.get("BF_TRAINING_PEAK") == "1":
-                print("Peak GPU memory per rank (MiB)  [BF_TRAINING_PEAK=1: "
-                      "counter reset at ACTIVE, so this is the TRAINING peak, "
-                      "not max(calibration, training)]:")
-            else:
-                print("Peak GPU memory per rank (MiB):")
+            print("Peak GPU memory per rank (MiB):")
             for rank_id, tensor in enumerate(gathered):
                 print(f"  rank {rank_id}: allocated={tensor[0]:.1f}  reserved={tensor[1]:.1f}")
     elif args.rank == 0:

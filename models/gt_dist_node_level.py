@@ -9,7 +9,6 @@ from gt_sp.initialize import (
     sequence_parallel_is_initialized,
     get_sequence_parallel_group,
     get_sequence_parallel_world_size,
-    get_sequence_parallel_rank,
 )
 from torch_scatter import scatter
 
@@ -23,7 +22,7 @@ except ModuleNotFoundError as exc:
     def apply_tier(layer, mode: str, x, **kwargs):
         if mode == "retain":
             return layer(x, **kwargs)
-        if mode in ("keep_mha", "ffn_only"):
+        if mode == "keep_mha":
             x = layer.forward_attn_only(x, **kwargs)
             return layer.forward_ffn_checkpointed(x)
 
@@ -335,13 +334,12 @@ class GT(nn.Module):
             "none": "none",
             "all": "layer",
             "layer": "layer",
-            "ffn_only": "ffn_only",
             "multi_tier": "multi_tier",
         }
         resolved_mode = mode_aliases.get(mode)
         if resolved_mode is None:
             raise ValueError(
-                f"activation_checkpoint_mode must be 'all', 'ffn_only', or 'multi_tier', got {mode!r}"
+                f"activation_checkpoint_mode must be 'all' or 'multi_tier', got {mode!r}"
             )
         enabled = bool(enabled) and resolved_mode != "none"
         self.activation_checkpoint = enabled

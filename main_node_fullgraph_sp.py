@@ -10,7 +10,6 @@ Architecture:
 """
 
 import argparse
-import contextlib
 import copy
 import gc
 import os

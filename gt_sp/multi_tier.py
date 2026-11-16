@@ -13,7 +13,6 @@ This module owns two public objects:
       EncoderLayer to implement forward_attn_only() and forward_ffn_checkpointed().
 """
 
-import os
 
 import torch
 import torch.distributed as dist
@@ -38,7 +37,6 @@ def apply_tier(layer, mode: str, x, **kwargs):
     --------------
     retain    : no checkpointing — full GPU activation retention.
     keep_mha  : MHA runs without checkpointing; FFN block is checkpointed.
-    ffn_only  : alias for keep_mha (same execution path).
     recompute : whole-layer gradient checkpoint (default / fallback).
 
     Each EncoderLayer must implement:
@@ -47,7 +45,7 @@ def apply_tier(layer, mode: str, x, **kwargs):
     """
     if mode == "retain":
         return layer(x, **kwargs)
-    if mode in ("keep_mha", "ffn_only"):
+    if mode == "keep_mha":
         x = layer.forward_attn_only(x, **kwargs)
         return layer.forward_ffn_checkpointed(x)
     # "recompute" / "layer" / any unrecognised string → full-layer recompute.
@@ -87,13 +85,6 @@ class _MultiTierResourceManager:
     CALIBRATE_RETAIN_FRONT: first layer retain, rest recompute.
     ACTIVE                : structured planner has run; _modes + _cache_edge set.
 
-    Note: T2_OFFLOAD (CPU offload) is excluded from the planner search space.
-    save_on_cpu does not reduce forward-pass peak GPU memory vs T0_RECOMPUTE
-    (activations are computed on GPU before the CPU transfer), and the
-    synchronous non-pinned PCIe transfer adds pure overhead in the backward
-    pass.  The three remaining tiers (T0/T1/T4) cover the memory-speed
-    tradeoff space without the CALIBRATE_OFFLOAD step.
-
     Training loop responsibilities
     ------------------------------
     - Call plan(device) at the start of each forward pass.
@@ -106,7 +97,6 @@ class _MultiTierResourceManager:
     # Tier identifiers — must match apply_tier() branch labels.
     T0_RECOMPUTE = "recompute"
     T1_KEEP_MHA  = "keep_mha"
-    T2_OFFLOAD   = "offload"
     T4_RETAIN    = "retain"
 
     # Edge-placement / build policies.
@@ -152,13 +142,11 @@ class _MultiTierResourceManager:
 
         # --- Profile measurements ---
         self._fwd_live_warmup:       int   = 0
-        self._fwd_live_offload:      int   = 0
         self._fwd_live_mha:          int   = 0
         self._fwd_live_mha_front:    int   = 0
         self._fwd_live_retain:       int   = 0
         self._fwd_live_retain_front: int   = 0
         self._cpu_live_warmup:       int   = 0
-        self._cpu_live_offload:      int   = 0
         self._peak_warmup:           int   = 0
         self._peak_mha:              int   = 0   # consolidated max(last, front)
         self._peak_mha_front:        int   = 0
@@ -167,17 +155,13 @@ class _MultiTierResourceManager:
         self._peak_retain_front:     int   = 0
         self._peak_retain_last:      int   = 0   # last-layer-only probe (cheap; deepest tier)
         self._t_fwd_recompute:    float = 0.0
-        self._t_fwd_offload:      float = 0.0
         self._t_fwd_mha:          float = 0.0
         self._t_fwd_retain:       float = 0.0
         self._t_bwd_recompute:    float = 0.0
-        self._t_bwd_offload:      float = 0.0
         self._t_bwd_mha:          float = 0.0
         self._t_bwd_retain:       float = 0.0
-        self._m_layer_offload:    int   = 0   # GPU bytes delta per offload layer
         self._m_layer_mha:        int   = 0   # GPU bytes per keep_mha layer
         self._m_layer_full:       int   = 0   # GPU bytes per retain layer
-        self._cpu_bytes_offload:  int   = 0   # CPU bytes delta per offload layer
 
         # --- Edge/topology info ---
         self._edge_bytes:  int   = 0
@@ -405,10 +389,6 @@ class _MultiTierResourceManager:
         self._state = self._WARMUP_RECOMPUTE
         if self._is_rank0() and not _already_announced:
             print("[MultiTierManager] Edge budget frozen. Starting WARMUP_RECOMPUTE.")
-
-    def global_offload_requested(self) -> bool:
-        """multi_tier no longer uses an outer save_on_cpu wrapper."""
-        return False
 
     def plan(self, device) -> None:
         """Set per-layer modes and reset peak stats at the start of each forward."""
@@ -996,18 +976,6 @@ class _MultiTierResourceManager:
         self._cache_edge = best_policy == self.EDGE_GPU_PERSIST
         self._modes = best_tiers
         self._state = self._ACTIVE
-        # Instrumentation only, OFF unless BF_TRAINING_PEAK=1.  The final
-        # "Peak GPU memory per rank" line reports max_memory_allocated() over the
-        # whole process, and the peak counter is only ever reset in the
-        # CALIBRATE_* states -- so by default it shows max(calibration peak,
-        # training peak), and calibration wins whenever the planner was allowed
-        # to retain the FRONT layer (1.70-1.77x on small graphs, 1.00x on large
-        # ones, where that step is skipped).  Resetting here makes the reported
-        # number the TRAINING peak.  This cannot change any decision: once
-        # ACTIVE, record_step() returns immediately and nothing reads the peak
-        # counter again.  See docs/experiment_log.md, E21.
-        if os.environ.get("BF_TRAINING_PEAK") == "1" and torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
         # Mirror the rw-device choice to the global force flag. Unconditional on
         # every (re-)plan, so a stale True can never leak across plan changes.
         self._set_rw_on_gpu(best_rw_on_gpu)
@@ -1059,11 +1027,7 @@ class _MultiTierResourceManager:
         """Yield feasible [R][K][N] structured plans.
 
         Recompute fills the prefix, keep_mha forms a suffix, and retain
-        occupies the deepest suffix.  T2_OFFLOAD is excluded: save_on_cpu
-        does not reduce forward-pass peak GPU memory vs T0_RECOMPUTE (all
-        activations are computed on GPU before the CPU transfer), and the
-        synchronous non-pinned PCIe transfer in the backward pass is pure
-        overhead compared to recomputation.
+        occupies the deepest suffix.
 
         ``build_peak`` is the profiling-measured GPU peak for this edge policy
         with all-recompute tiers (i.e. ``edge_profile["gpu_peak_bytes"]``).  It
@@ -1259,7 +1223,6 @@ class _MultiTierResourceManager:
         valid_modes = {
             self.T0_RECOMPUTE,
             self.T1_KEEP_MHA,
-            self.T2_OFFLOAD,
             self.T4_RETAIN,
         }
         if any(m not in valid_modes for m in modes):

@@ -155,7 +155,7 @@ To use a **fixed** split instead of adaptive selection, drop
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--activation_checkpoint_mode` | `multi_tier` enables the planner; also `all` / `ffn_only` for fixed recomputation | none |
+| `--activation_checkpoint_mode` | `multi_tier` enables the planner; also `all` for fixed recomputation | none |
 | `--multi_tier_gpu_memory_limit_mib` | HBM budget the planner must fit within (MiB) | 0 (physical) |
 | `--edge_build_device` | Default edge-build device `gpu`/`cpu` (the planner may offload RW to CPU automatically) | gpu |
 | `--disable_edge_prefetch` | Ablation: build next-epoch edges in the foreground (no CPU↔GPU overlap) | off |

@@ -1,6 +1,3 @@
-import argparse
-
-
 def add_node_common_args(parser, defaults=None):
     defaults = defaults or {}
 
@@ -76,7 +73,7 @@ def add_node_common_args(parser, defaults=None):
         "--attn_type",
         type=str,
         default=defaults.get("attn_type", "sparse"),
-        help="attention type: sparse/full/flash/performer",
+        help="attention type: sparse/full/performer",
     )
 
     parser.add_argument("--weight_decay", type=float, default=defaults.get("weight_decay", 0.01))
@@ -161,64 +158,6 @@ def add_node_common_args(parser, defaults=None):
     )
 
 
-def add_node_batch_sp_args(parser, defaults=None):
-    defaults = defaults or {}
-
-    parser.add_argument(
-        "--batch_subgraph_mode",
-        type=str,
-        default=defaults.get("batch_subgraph_mode", "induced"),
-        choices=["induced", "seed_rw"],
-        help="batch subgraph construction: induced subgraph or seed-based full-graph random walk",
-    )
-    parser.add_argument(
-        "--seed_batch_size",
-        type=int,
-        default=defaults.get("seed_batch_size"),
-        help="number of seed/query nodes per batch when --batch_subgraph_mode seed_rw; defaults to seq_len",
-    )
-
-    parser.add_argument(
-        "--seq_len",
-        type=int,
-        default=defaults.get("seq_len", 256000),
-        help="total sequence length here",
-    )
-
-    parser.add_argument("--full_attn_hop_stats", action="store_true", default=False, help="enable full attention hop-mass stats in val")
-    parser.add_argument("--full_attn_hop_mass", type=float, default=0.95, help="target hop mass ratio (e.g., 0.95)")
-    parser.add_argument("--full_attn_hop_max_queries", type=int, default=defaults.get("full_attn_hop_max_queries", 64), help="max queries per batch for hop-mass stats")
-    parser.add_argument(
-        "--full_attn_hop_query_sampling",
-        type=str,
-        default=defaults.get("full_attn_hop_query_sampling", "random"),
-        choices=["random", "prefix"],
-        help="query selection for full-attention hop-mass stats: random samples without replacement or the old prefix-based order",
-    )
-    parser.add_argument("--full_attn_hop_max_batches", type=int, default=defaults.get("full_attn_hop_max_batches", 1), help="max batches per layer to collect hop-mass stats")
-    parser.add_argument("--full_attn_hop_max_hop", type=int, default=defaults.get("full_attn_hop_max_hop", 64), help="max hop to explore when collecting hop-mass stats (<=0 for no limit)")
-    parser.add_argument(
-        "--full_attn_hop_stats_dir",
-        type=str,
-        default=defaults.get("full_attn_hop_stats_dir", "./plot/hop_stats"),
-        help="output root directory for per-epoch full-attention hop-mass statistics",
-    )
-    parser.add_argument(
-        "--full_attn_hop_stats_tag",
-        type=str,
-        default=defaults.get("full_attn_hop_stats_tag", ""),
-        help="optional suffix appended to the hop-mass stats directory name",
-    )
-    parser.add_argument(
-        "--attn_bias_mode",
-        type=str,
-        default=defaults.get("attn_bias_mode", "none"),
-        choices=["none", "local_spd"],
-        help="Attention bias encoding mode: none (disabled) | local_spd (per-batch BFS)",
-    )
-    parser.add_argument("--attn_bias_max_dist", type=int, default=defaults.get("attn_bias_max_dist", 5), help="[local_spd] max hop distance; distances > this are clamped. one-hot dim = max_dist+1")
-
-
 def add_node_fullgraph_sp_args(parser, defaults=None):
     defaults = defaults or {}
 
@@ -241,16 +180,13 @@ def add_node_fullgraph_sp_args(parser, defaults=None):
         "--activation_checkpoint_mode",
         type=str,
         default=defaults.get("activation_checkpoint_mode"),
-        choices=["all", "ffn_only", "multi_tier"],
+        choices=["all", "multi_tier"],
         help=(
             "activation checkpoint mode: "
             "'all' checkpoints the full EncoderLayer; "
-            "'ffn_only' checkpoints only the FFN block, keeping all MHA activations to "
-            "eliminate A2A recomputation from backward (faster backward, higher peak memory); "
-            "'multi_tier' uses a four-tier scheduler (recompute / offload to pinned CPU / "
-            "ffn-only checkpoint / retain on GPU) with fail-fast-recover fallback: starts "
-            "uniformly at recompute while edge budget is still exploring, and switches to "
-            "CPU offload on GPU OOM."
+            "'multi_tier' lets the planner pick a per-layer tier (recompute / keep_mha / "
+            "retain) together with the edge policy; it starts uniformly at recompute while "
+            "the edge budget is still exploring."
         ),
     )
     parser.add_argument(
@@ -386,14 +322,6 @@ def _normalize_attention_dropout_args(args):
         args.attention_dropout_rate = 0.0 if model in ("gt", "exphormer") else 0.5
 
 
-def normalize_main_node_sp_args(args):
-    _normalize_checkpoint_args(args)
-    _normalize_attention_dropout_args(args)
-    if str(getattr(args, "model", "")).lower() == "gt":
-        args.attn_type = "sparse"
-    return args
-
-
 def normalize_main_node_fullgraph_sp_args(args):
     _normalize_checkpoint_args(args)
     _normalize_attention_dropout_args(args)
@@ -423,7 +351,7 @@ def _normalize_checkpoint_args(args):
     if checkpoint_mode is None:
         return
     checkpoint_mode = str(checkpoint_mode).lower()
-    if checkpoint_mode not in {"all", "ffn_only", "multi_tier"}:
+    if checkpoint_mode not in {"all", "multi_tier"}:
         raise ValueError(f"Unsupported activation_checkpoint_mode: {checkpoint_mode}")
     args.activation_checkpoint_mode = checkpoint_mode
 

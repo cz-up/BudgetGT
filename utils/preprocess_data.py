@@ -1,17 +1,11 @@
 import numpy as np
 import torch
-from torch_geometric.data import InMemoryDataset, download_url, Data
-from torch.nn import functional as F
-from torch.utils.data import DataLoader
-from functools import partial
 import scipy.sparse as sp
 import scipy
 import scipy.io
-from torch_geometric.datasets import Planetoid, Amazon, Actor, CitationFull, Coauthor, HeterophilousGraphDataset
-from torch.nn.functional import normalize
+from torch_geometric.datasets import Planetoid, Amazon, CitationFull, Coauthor, HeterophilousGraphDataset
 import torch_geometric.transforms as T
 from torch_geometric.utils import coalesce
-from tqdm import tqdm
 import os
 import json
 import shutil

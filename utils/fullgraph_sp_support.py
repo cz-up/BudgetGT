@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from torch_geometric.utils import coalesce
 
 from gt_sp.comm_profiler import profile_call, record_scalar
-from gt_sp.reducer import build_gradient_reducer
 from gt_sp.utils import (
     _merge_edge_index_list,
     adjust_edge_index_nomerge,
@@ -2043,30 +2042,6 @@ class _AdaptiveEdgeBudgetController:
         # shift_* keep the total budget fixed so they are never gated here.
         out = {k: v for k, v in out.items() if self._growth_fits(v)}
         return out
-
-    def observe_peak(self, peak_mib) -> None:
-        """Record the full-graph step peak observed at the current total budget.
-
-        Called once per budget-phase epoch with an SP-synchronized peak so that
-        every rank builds an identical (budget, peak) history and therefore
-        gates budget growth identically (a divergent budget would deadlock the
-        collective probe).
-        """
-        if (not self.enabled) or self.frozen or self._gpu_limit_mib <= 0:
-            return
-        if peak_mib is None or peak_mib <= 0:
-            return
-        # Over-budget flag (drives the memory-driven shrink): the current budget
-        # already exceeds the usable limit, so growth must stop and B be reduced.
-        limit = self._gpu_limit_mib * (1.0 - self._gpu_safety_margin)
-        self._over_budget = peak_mib > limit
-        total = int(self.real_budget + self.rw_budget)
-        for i, (b, p) in enumerate(self._peak_hist):
-            if b == total:
-                if peak_mib > p:
-                    self._peak_hist[i] = (total, float(peak_mib))
-                return
-        self._peak_hist.append((total, float(peak_mib)))
 
     def _predict_peak(self, target_total: int):
         """Conservatively extrapolate the floor peak at ``target_total`` from the

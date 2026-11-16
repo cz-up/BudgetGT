@@ -322,13 +322,12 @@ class Exphormer(nn.Module):
             "none": "none",
             "all": "layer",
             "layer": "layer",
-            "ffn_only": "ffn_only",
             "multi_tier": "multi_tier",
         }
         resolved_mode = mode_aliases.get(mode)
         if resolved_mode is None:
             raise ValueError(
-                f"activation_checkpoint_mode must be 'all', 'ffn_only', or 'multi_tier', got {mode!r}"
+                f"activation_checkpoint_mode must be 'all' or 'multi_tier', got {mode!r}"
             )
         enabled = bool(enabled) and resolved_mode != "none"
         self.activation_checkpoint = enabled
