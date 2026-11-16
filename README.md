@@ -63,9 +63,10 @@ OGB / PyTorch Geometric on first use — just run the command above.
 ### Datasets requiring raw files: snap-patents, genius, amazon
 
 These ship as raw `.mat`/`.npz` files that must be staged locally before
-running `preprocess_data.py`. Place them under `utils/dataset/` as shown
-below (this is also where they already live in this checkout); the
-processed output is regenerated from these on demand and is safe to delete.
+running `preprocess_data.py`. They are not included in this repository:
+download them from the sources below and place them under `utils/dataset/`
+(or directly under `<dataset_dir>/<name>/`). The processed output is
+regenerated from these on demand and is safe to delete.
 
 | Dataset | Raw files | Source | Local path |
 |---|---|---|---|
@@ -74,12 +75,18 @@ processed output is regenerated from these on demand and is safe to delete.
 | amazon | `adj_full.npz`, `feats.npy`, `labels.npy` | GraphSAINT / PyG `AmazonProducts` release (Google Drive file IDs `17qhNA8H1IpbkkR-T2BmPQm8QNW5do-aa`, `10SW8lCvAj-kb6ckkfTOC5y0l8XXdtMxj`, and — see note below — `class_map.json` id `1LIl4kimLfftj4-7NmValuWyCQE8AaE7P`) | `utils/dataset/amazon/` |
 
 > **amazon label format note:** `preprocess_data.py` expects a dense
-> `labels.npy` (one-hot, `[num_nodes, num_classes]`), not the official
-> `class_map.json` (a `{node_id: class_id}` dict). The `labels.npy` already
-> in `utils/dataset/amazon/` was pre-converted from `class_map.json`; if you
-> download the raw release fresh, convert `class_map.json` to that dense
-> format yourself before running `preprocess_data.py`, or ask for that
-> conversion to be added to the script.
+> `labels.npy` (`[num_nodes, num_classes]`, float32), not the official
+> `class_map.json` (a `{node_id: [0/1, ...]}` dict). Convert it once after
+> downloading:
+>
+> ```bash
+> cd utils/dataset/amazon
+> python -c "import json, numpy as np; m = json.load(open('class_map.json')); np.save('labels.npy', np.array([m[str(i)] for i in range(len(m))], dtype=np.float32))"
+> ```
+>
+> This reproduces the `labels.npy` used in the paper bit for bit
+> (1,569,960 × 107). `role.json` (the official split) is downloaded
+> automatically.
 
 Commands per dataset:
 
@@ -178,9 +185,8 @@ chosen plan is printed as, e.g.:
 Helper scripts live under `scripts/`:
 
 - `scripts/planner_vs_fixed_policy.sh` — planner vs. fixed execution strategies
-  across memory budgets (Section "Effectiveness of the planner").
-- `scripts/graphormer_hparam_influence.sh` — the `L × P` hyperparameter sweep.
-- `scripts/edge_budget_sweep.sh` — budget-related sweeps.
+  across memory budgets (Section "Effectiveness of Physical Planning").
+- `scripts/edge_budget_sweep.sh` — adaptive and fixed edge-budget sweeps.
 
 Example — the planner / memory-budget sweep on Amazon and snap-patents:
 
@@ -189,8 +195,6 @@ MODEL=graphormer DATASETS="amazon snap-patents" \
   CONDITIONS="naive_aggressive naive_gpu_recompute naive_conservative planner" \
   MEM_LIMITS_MIB="16000 24000 40000" \
   BUDGET=8 SPLITS="4,4" LARGE_BUDGET=16 \
-  bash scripts/ch4_naive_fixed_policy.sh
+  bash scripts/planner_vs_fixed_policy.sh
 ```
 
-Plotting utilities (heatmaps, split-fraction / split-bar figures) are under
-`plot/`.
