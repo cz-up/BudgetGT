@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.so
+.DS_Store
+dataset/
+model_ckpt/
+*.log
+*.pkl
+*.pt
+*.pth

@@ -1,0 +1,22 @@
+# Core dependencies for BudgetGT (tested with Python 3.10, PyTorch 2.1.2, CUDA 12.1).
+# Install PyTorch and PyG extension wheels matching your local CUDA toolkit:
+#   https://pytorch.org/get-started/locally/
+#   https://data.pyg.org/whl/
+#   https://www.dgl.ai/pages/start.html
+
+torch>=2.1.0,<2.5.0
+torch-geometric>=2.5.0
+torch-scatter>=2.1.2
+torch-sparse>=0.6.18
+torch-cluster>=1.6.3
+dgl>=2.1.0
+ogb>=1.3.6
+numpy>=1.24.0,<2.0.0
+scipy>=1.11.0
+scikit-learn>=1.3.0
+psutil>=5.9.0
+gdown>=5.0.0
+PyYAML>=6.0
+tqdm>=4.65.0
+networkx>=2.8.5
+PyMetis>=2022.1
